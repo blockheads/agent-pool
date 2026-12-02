@@ -26,7 +26,7 @@ settings() { # the AGENT_* settings (README, Settings); called again after a con
   AGY_ARGS="${AGENT_AGY_ARGS:-}"   # agy (Google Gemini / Antigravity CLI)
   # 1: workers (not the orchestrator) skip permission prompts: claude --dangerously-skip-permissions, codex --yolo, agy --dangerously-skip-permissions
   SKIP_PERMISSIONS="${AGENT_SKIP_PERMISSIONS:-0}"
-  # Claude sessions join Remote Control (the Claude app) unless AGENT_REMOTE_CONTROL=0
+  # Claude and agy sessions join Remote Control unless AGENT_REMOTE_CONTROL=0
   REMOTE_CONTROL="${AGENT_REMOTE_CONTROL:-1}"
   # Claude's usage-limit notice, looked for in the last lines of a window (a guess: see README, Known gaps).
   LIMIT_RE="${AGENT_LIMIT_RE:-hit your [^.]{0,20}limit|usage limit reached|limit reached.{0,20}resets|out of extra usage}"
@@ -148,21 +148,19 @@ for h in sys.argv[2:]:
 print(best[1])' "$1" "${homes[@]}" 2>/dev/null || true
 }
 
-# A folder trusted by one Gemini home is trusted by the account an agent moves to (no trust prompt).
+# Agents run in your repo or its worktrees: trust the folder for the account, so agy doesn't ask.
 gemini_trust() { # account, folder
-  local homes=() a; for a in $(gemini_accounts); do homes+=("$(gemini_home "$a")/.gemini/antigravity-cli/settings.json"); done
   python3 -c '
 import json, os, sys
 dst, folder = sys.argv[1], sys.argv[2]
 def load(f):
     try: return json.load(open(f))
     except Exception: return {}
-if not any(folder in load(f).get("trustedWorkspaces", []) for f in sys.argv[3:]): sys.exit()
 d = load(dst); t = d.setdefault("trustedWorkspaces", [])
 if folder in t: sys.exit()
 t.append(folder); os.makedirs(os.path.dirname(dst), exist_ok=True)
 json.dump(d, open(dst + ".tmp", "w"), indent=2); os.replace(dst + ".tmp", dst)' \
-    "$(gemini_home "$1")/.gemini/antigravity-cli/settings.json" "$2" "${homes[@]}" 2>/dev/null || true
+    "$(gemini_home "$1")/.gemini/antigravity-cli/settings.json" "$2" 2>/dev/null || true
 }
 
 # "agy": the Gemini account with the fewest agents in the session, skipping those at their limit.
@@ -195,10 +193,12 @@ launch_cmd() { # account
   if is_gemini "$account"; then
     local gargs="$AGY_ARGS" genv; genv="$(gemini_env "$account")"
     [[ -n "${L_WORKER:-}" && "$SKIP_PERMISSIONS" == 1 ]] && gargs+=" --dangerously-skip-permissions"
+    # Remote Control: follow the session from another device (a plain flag: agy names nothing).
+    [[ -n "${L_RC:-}" && "$REMOTE_CONTROL" != 0 ]] && gargs+=" --remote-control"
+    local dir="${PWD_OF_WINDOW:-$PWD}"; gemini_trust "$account" "$dir"
     if [[ -n "${L_RESUME:-}" ]]; then
       # The folder's newest conversation, whichever Gemini account had it (--continue sees only its own).
-      local dir="${PWD_OF_WINDOW:-$PWD}" cid; cid="$(gemini_last_conversation "$dir")"
-      gemini_trust "$account" "$dir"
+      local cid; cid="$(gemini_last_conversation "$dir")"
       if [[ -n "$cid" ]]; then printf '%sagy --conversation %s %s' "$genv" "$cid" "$gargs"
       else printf '%sagy --continue %s' "$genv" "$gargs"; fi
     else printf '%sagy %s -i "$(cat %q)"' "$genv" "$gargs" "$L_PROMPT"; fi
@@ -411,7 +411,7 @@ $task
 $ending
 EOF
   record_account "$s" "$name" "$account"
-  L_WORKER=1 L_PROMPT="$prompt" L_RC="$(basename "$repo") $name" L_RESUME="" L_SID="" L_SYS=""
+  L_WORKER=1 PWD_OF_WINDOW="$wt" L_PROMPT="$prompt" L_RC="$(basename "$repo") $name" L_RESUME="" L_SID="" L_SYS=""
   run_in_window "$s" "$name" "$wt" "$account" "$(launch_cmd "$account")"
   start_watcher "$s"
   echo "spawned $name ($account) in $wt on $branch"

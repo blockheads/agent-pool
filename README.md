@@ -166,8 +166,13 @@ chat from its state file).
 ## Remote Control
 
 Every Claude session (orchestrator and workers) joins Remote Control, so it shows up in the Claude app as
-`<repo> orchestrator` or `<repo> <worker>`, and you can follow or answer it from your phone. Set
-`AGENT_REMOTE_CONTROL=0` to turn that off.
+`<repo> orchestrator` or `<repo> <worker>`, and you can follow or answer it from your phone. agy (Gemini)
+sessions start with `agy --remote-control` too: agy takes no name, it prints a link in the session to open on
+the other device (and needs a Google login, not a `GEMINI_API_KEY`). Set `AGENT_REMOTE_CONTROL=0` to turn both
+off.
+
+agy asks whether to trust a new folder; agent-pool adds each agent's worktree (and the repo, for the
+orchestrator) to that account's `trustedWorkspaces` before launching, so it doesn't ask.
 
 ## Worktree hooks
 
