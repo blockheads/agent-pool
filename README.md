@@ -43,7 +43,7 @@ agent help
 
 ## Accounts
 
-`a` is your default `~/.claude`. Any other name is a profile at `~/.claude-<name>`. `codex` is the Codex CLI.
+`a` is your default `~/.claude`. Any other name is a profile at `~/.claude-<name>`. `codex` is the Codex CLI, `agy` is agy (Google Gemini): `agent spawn agy <name> "<task>"`, or `-a agy` in /task, /session and /quick-task. Extra flags: `AGENT_AGY_ARGS`.
 
 ```bash
 agent profile b      # creates ~/.claude-b, sharing ~/.claude's settings, skills, memory and conversations

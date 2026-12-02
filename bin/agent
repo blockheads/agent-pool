@@ -23,12 +23,13 @@ settings() { # the AGENT_* settings (README, Settings); called again after a con
   # Extra flags for every claude / codex launch, e.g. AGENT_CLAUDE_ARGS="--model sonnet"
   CLAUDE_ARGS="${AGENT_CLAUDE_ARGS:-}"
   CODEX_ARGS="${AGENT_CODEX_ARGS:-}"
-  # 1: workers (not the orchestrator) skip permission prompts: claude --dangerously-skip-permissions, codex --yolo
+  AGY_ARGS="${AGENT_AGY_ARGS:-}"   # agy (Google Gemini / Antigravity CLI)
+  # 1: workers (not the orchestrator) skip permission prompts: claude --dangerously-skip-permissions, codex --yolo, agy --dangerously-skip-permissions
   SKIP_PERMISSIONS="${AGENT_SKIP_PERMISSIONS:-0}"
   # Claude sessions join Remote Control (the Claude app) unless AGENT_REMOTE_CONTROL=0
   REMOTE_CONTROL="${AGENT_REMOTE_CONTROL:-1}"
   # Claude's usage-limit notice, looked for in the last lines of a window (a guess: see README, Known gaps).
-  LIMIT_RE="${AGENT_LIMIT_RE:-hit your (usage )?limit|usage limit reached|limit reached.{0,20}resets|out of extra usage}"
+  LIMIT_RE="${AGENT_LIMIT_RE:-hit your [^.]{0,20}limit|usage limit reached|limit reached.{0,20}resets|out of extra usage}"
   # The watcher: a plain shell loop (no model, no tokens) running rebalance every WATCH_EVERY seconds.
   AUTO_REBALANCE="${AGENT_AUTO_REBALANCE:-1}"
   WATCH_EVERY="${AGENT_WATCH_EVERY:-90}"
@@ -57,12 +58,14 @@ agent orch <account> [--fresh]   restart the orchestrator on another account (sa
                                  a new one that picks up from its state file)
 agent rebalance                  move each Claude agent stuck at its usage limit (orchestrator too) to an
                                  account that isn't; agents still working stay where they are
+agent unlimit <account>          forget an account's remembered limit (after a plan upgrade)
 agent watch [--stop]             the background watcher (started by start and spawn): a shell loop that
                                  runs rebalance every 90 s; AGENT_AUTO_REBALANCE=0 turns it off
 agent profile <account>          create ~/.claude-<account> sharing your setup (then log in)
 agent accounts                   list accounts
 
-accounts: a = your default ~/.claude, any other name = ~/.claude-<name>, codex = Codex CLI
+accounts: a = your default ~/.claude, any other name = ~/.claude-<name>, codex = Codex CLI,
+          agy = agy (Google Gemini)
 EOF
 }
 
@@ -77,6 +80,7 @@ config_dir() { # claude config dir for an account; empty for the default
 
 check_account() {
   [[ "$1" == codex ]] && { need codex; return; }
+  [[ "$1" == agy ]] && { need agy; return; }
   local dir; dir="$(config_dir "$1")"
   [[ -z "$dir" || -d "$dir" ]] || die "no profile for '$1': run 'agent profile $1' and log in"
 }
@@ -86,7 +90,7 @@ check_account() {
 live_session() { # account (unused: every account is checked), folder, session id|last
   { claude agents --json --cwd "$2" 2>/dev/null || echo "[]"
     local d; for d in "$HOME"/.claude-*/; do
-      [[ -d "$d" ]] && { CLAUDE_CONFIG_DIR="${d%/}" claude agents --json --cwd "$2" 2>/dev/null || echo "[]"; }
+      [[ -d "$d" && "$d" != *.lock/ ]] && { CLAUDE_CONFIG_DIR="${d%/}" claude agents --json --cwd "$2" 2>/dev/null || echo "[]"; }
     done
   } | python3 -c '
 import json, sys
@@ -100,7 +104,7 @@ while True:  # one JSON array per account
     sessions += arr if isinstance(arr, list) else []
 for x in sessions:
     if x.get("cwd") == sys.argv[2] and (want == "last" or x.get("sessionId") == want):
-        print(x["id"], x.get("pid", "")); break' "$3" "$2" || true
+        print(x.get("id") or "-", x.get("pid", "")); break' "$3" "$2" || true
 }
 
 # The command line that starts an agent on an account. Set before calling:
@@ -116,6 +120,13 @@ launch_cmd() { # account
     else printf 'codex %s "$(cat %q)"' "$cargs" "$L_PROMPT"; fi
     return
   fi
+  if [[ "$account" == agy ]]; then
+    local gargs="$AGY_ARGS"
+    [[ -n "${L_WORKER:-}" && "$SKIP_PERMISSIONS" == 1 ]] && gargs+=" --dangerously-skip-permissions"
+    if [[ -n "${L_RESUME:-}" ]]; then printf 'agy --continue %s' "$gargs"
+    else printf 'agy %s -i "$(cat %q)"' "$gargs" "$L_PROMPT"; fi
+    return
+  fi
   local dir env=""; dir="$(config_dir "$account")"
   [[ -n "$dir" ]] && env="CLAUDE_CONFIG_DIR=$(printf %q "$dir") "
   # A new worktree asks again for the repo's .mcp.json servers: approve them, it's the same repo.
@@ -128,7 +139,7 @@ launch_cmd() { # account
   # Switching accounts (L_STOP_LIVE=1) stops it instead, so the resume runs on the new account.
   if [[ -n "${L_RESUME:-}" ]]; then
     local live id pid; live="$(live_session "$account" "$PWD_OF_WINDOW" "$L_RESUME")"
-    read -r id pid <<<"$live" || true
+    read -r id pid <<<"$live" || true; [[ "${id:-}" == - ]] && id=""
     if [[ -n "${id:-}" && "${L_STOP_LIVE:-}" != 1 ]]; then
       printf '%sclaude attach %s' "$env" "$id"; return
     elif [[ -n "${pid:-}" ]]; then
@@ -211,7 +222,7 @@ launch_orchestrator() { # session, account, fresh|""
   local sidfile; sidfile="$(agents_dir "$s")/orchestrator.session"
   local sid; sid="$(cat "$sidfile" 2>/dev/null || true)"
   PWD_OF_WINDOW="$repo" L_SYS="$ORCH_PROMPT" L_RC="$(basename "$repo") orchestrator" L_RESUME="" L_SID="" L_PROMPT=""
-  if [[ "$account" == codex ]]; then # codex has no system prompt flag: lead with the instructions
+  if [[ "$account" == codex || "$account" == agy ]]; then # no system prompt flag: lead with the instructions
     L_PROMPT="$(orch_prompt_file "$s").codex"
     { cat "$ORCH_PROMPT"; echo; cat "$(orch_prompt_file "$s")"; } >"$L_PROMPT"
   elif [[ -z "$fresh" && -n "$sid" ]]; then
@@ -246,7 +257,8 @@ restore() { # session
 
 # --- commands --------------------------------------------------------------
 
-is_account() { [[ "$1" == a || "$1" == codex || -d "$HOME/.claude-$1" ]]; }
+# Claude Code makes ~/.claude-<name>.lock beside a config dir: never an account.
+is_account() { [[ "$1" != *.lock && ( "$1" == a || "$1" == codex || "$1" == agy || -d "$HOME/.claude-$1" ) ]]; }
 
 cmd_start() { # [account] [repo], either order: an account that isn't a folder here is the account
   local account="" path="." arg
@@ -381,7 +393,7 @@ cmd_orch() {
 
 cmd_profile() {
   [[ $# -eq 1 ]] || die "usage: agent profile <account>"
-  [[ "$1" != a && "$1" != codex ]] || die "'$1' needs no profile"
+  [[ "$1" != a && "$1" != codex && "$1" != agy ]] || die "'$1' needs no profile"
   local dir; dir="$(config_dir "$1")"
   mkdir -p "$dir"
   # Everything but the login: instructions, settings, skills, plugins, memory and conversations.
@@ -389,14 +401,67 @@ cmd_profile() {
   for item in CLAUDE.md settings.json agents commands skills hooks plugins projects; do
     [[ -e "$HOME/.claude/$item" && ! -e "$dir/$item" ]] && ln -s "$HOME/.claude/$item" "$dir/$item"
   done
+  # User-scope MCP servers live in .claude.json, which is per account (not shared): copy them over.
+  python3 -c '
+import json, os, subprocess, sys
+src = os.path.expanduser("~/.claude.json")
+servers = json.load(open(src)).get("mcpServers", {}) if os.path.exists(src) else {}
+dst = os.path.join(sys.argv[1], ".claude.json")
+have = json.load(open(dst)).get("mcpServers", {}) if os.path.exists(dst) else {}
+env = dict(os.environ, CLAUDE_CONFIG_DIR=sys.argv[1])
+for name, cfg in servers.items():
+    if name not in have:
+        subprocess.run(["claude", "mcp", "add-json", "-s", "user", name, json.dumps(cfg)], env=env, stdout=subprocess.DEVNULL)
+        print("  mcp server copied:", name)' "$dir" || true
   echo "profile $1: $dir"
   echo "log in once: CLAUDE_CONFIG_DIR=$dir claude   (then /login with the other account)"
 }
 
-claude_accounts() { echo a; local d; for d in "$HOME"/.claude-*/; do [[ -d "$d" ]] && basename "$d" | sed 's/^\.claude-//'; done; }
+claude_accounts() { echo a; local d; for d in "$HOME"/.claude-*/; do [[ -d "$d" && "$d" != *.lock/ ]] && basename "$d" | sed 's/^\.claude-//'; done; }
 
-limited_window() { # session, window: its screen ends in the usage-limit notice
-  tmux capture-pane -p -t "$1:$2" | grep -v '^[[:space:]]*$' | tail -n 8 | grep -qiE "$LIMIT_RE"
+transcript_of() { # session, window: that agent's conversation file (Claude's shared projects/ folder)
+  local s="$1" w="$2" dir id=""
+  if [[ "$w" == orchestrator ]]; then dir="$(repo_of "$s")"; id="$(cat "$(agents_dir "$s")/orchestrator.session" 2>/dev/null || true)"
+  else dir="$(worktree_of "$s" "$w")"; fi
+  local proj; proj="$HOME/.claude/projects/$(sed 's/[^A-Za-z0-9]/-/g' <<<"$dir")"
+  if [[ -n "$id" ]]; then echo "$proj/$id.jsonl"; else ls -t "$proj"/*.jsonl 2>/dev/null | head -n 1; fi
+}
+
+stuck_until() { # session, window: when its usage limit ends (epoch), if it is stuck at one
+  local f; f="$(transcript_of "$1" "$2")"
+  local since; since="$(stat -c %Y "$(agents_dir "$1")/$2.account" 2>/dev/null || echo 0)"
+  if [[ -n "$f" && -f "$f" ]]; then
+    tail -n 40 "$f" | python3 -c '
+import sys, json, re, datetime, time
+from zoneinfo import ZoneInfo
+last = None
+for line in sys.stdin:
+    try: j = json.loads(line)
+    except ValueError: continue
+    if j.get("type") == "assistant": last = j
+if last is None or last.get("error") != "rate_limit": sys.exit(1)
+t = datetime.datetime.fromisoformat(last["timestamp"].replace("Z", "+00:00"))
+if t.timestamp() <= float(sys.argv[1]): sys.exit(1)
+text = " ".join(c.get("text", "") for c in (last.get("message") or {}).get("content") or [] if isinstance(c, dict))
+m = re.search(r"resets (?:([A-Za-z]{3}) (\d{1,2}), )?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\)", text)
+end = t.timestamp() + 1800  # unreadable: look again in half an hour
+if m:
+    try:
+        tz = ZoneInfo(m.group(6)); base = t.astimezone(tz)
+        hour = int(m.group(3)) % 12 + (12 if m.group(5) == "pm" else 0)
+        if m.group(1):
+            mon = datetime.datetime.strptime(m.group(1), "%b").month
+            d = base.replace(month=mon, day=int(m.group(2)), hour=hour, minute=int(m.group(4) or 0), second=0, microsecond=0)
+            if d <= base: d = d.replace(year=d.year + 1)
+        else:
+            d = base.replace(hour=hour, minute=int(m.group(4) or 0), second=0, microsecond=0)
+            if d <= base: d += datetime.timedelta(days=1)
+        end = d.timestamp()
+    except Exception: pass
+print(int(end))' "$since" && return 0
+  fi
+  tmux capture-pane -p -t "$1:$2" | grep -v '^[[:space:]]*$' | tail -n 8 | grep -qiE "$LIMIT_RE" && { echo $(( $(date +%s) + 1800 )); return 0; }
+  return 1
 }
 
 wait_ready() { # session, window: until the new Claude shows its prompt (up to 90 s)
@@ -418,31 +483,43 @@ move_worker() { # session, name, account: resume its chat on the account, then t
   else echo "  $name -> $account (no prompt yet: check it)"; fi
 }
 
-cmd_rebalance() { # move each Claude agent stuck at its usage limit to an account that isn't; others stay put
+cmd_rebalance() { # a stuck agent: moved to an account that isn't at its limit, or nudged once its own has reset
   [[ $# -eq 0 ]] || die "usage: agent rebalance"
-  local s; s="$(session)"
-  local -A full=() count=() stuck=()
-  local w a windows=() acct=()
+  local s; s="$(session)"; local dir; dir="$(state_dir "$s")/limits"; mkdir -p "$dir"
+  local now; now="$(date +%s)"
+  local -A stuck=() full=() count=()
+  local w a r cur windows=() acct=()
   while read -r w; do
     a="$(tmux show-options -w -t "$s:$w" -v @agent_account 2>/dev/null || recorded_account "$s" "$w")"
-    [[ "$a" == codex ]] && continue
+    [[ "$a" == codex || "$a" == agy ]] && continue
     windows+=("$w"); acct+=("$a")
-    limited_window "$s" "$w" && { full[$a]=1; stuck[$w]=1; }
+    if r="$(stuck_until "$s" "$w")"; then # remember when this account is usable again
+      stuck[$w]=$r; cur="$(cat "$dir/$a" 2>/dev/null || echo 0)"; (( r > cur )) && echo "$r" >"$dir/$a"
+    fi
   done < <(tmux list-windows -t "$s" -F '#W')
   (( ${#stuck[@]} )) || { echo "no agent is at its usage limit"; return 0; }
-  local healthy=() h
-  for h in $(claude_accounts); do [[ -n "${full[$h]:-}" ]] || { healthy+=("$h"); count[$h]=0; }; done
-  local names="${!full[*]}"
-  (( ${#healthy[@]} )) || die "every Claude account is at its limit ($names): nothing to move to"
+  local healthy=() h info=""
+  for h in $(claude_accounts); do
+    cur="$(cat "$dir/$h" 2>/dev/null || echo 0)"
+    if (( cur > now )); then full[$h]=$cur; info+="$h until $(date -d "@$cur" '+%a %H:%M'), "
+    else healthy+=("$h"); count[$h]=0; fi
+  done
   local i; for i in "${!windows[@]}"; do [[ -n "${count[${acct[$i]}]+x}" ]] && count[${acct[$i]}]=$(( count[${acct[$i]}] + 1 )); done
   least() { local b="" x; for x in "${healthy[@]}"; do [[ -z "$b" || ${count[$x]} -lt ${count[$b]} ]] && b="$x"; done; echo "$b"; }
-  echo "at limit: $names; moving its stuck agents to: ${healthy[*]}"
-  local orch=""
-  for w in "${windows[@]}"; do
-    [[ -n "${stuck[$w]:-}" ]] || continue
-    if [[ "$w" == orchestrator ]]; then orch=1; continue; fi
-    h="$(least)"; count[$h]=$(( count[$h] + 1 ))
-    move_worker "$s" "$w" "$h"
+  echo "limits: ${info:-none};  usable: ${healthy[*]:-none}"
+  local orch="" ow
+  for i in "${!windows[@]}"; do
+    w="${windows[$i]}"; a="${acct[$i]}"; [[ -n "${stuck[$w]:-}" ]] || continue
+    if [[ -z "${full[$a]:-}" ]]; then # its own account is usable again: it just has not been told
+      if [[ "$w" == orchestrator ]]; then
+        attached "$s" "$w" || type_into "$s:$w" "Your usage limit has reset. Continue where you left off."
+        echo "  $w: limit over on $a, told to continue"
+      elif attached "$s" "$w"; then echo "  $w: limit over on $a (you're in it: say continue)"
+      else type_into "$s:$w" "Your usage limit has reset. Continue where you left off."; echo "  $w: limit over on $a, told to continue"; fi
+    elif (( ${#healthy[@]} )); then
+      if [[ "$w" == orchestrator ]]; then orch=1; continue; fi
+      h="$(least)"; count[$h]=$(( count[$h] + 1 )); move_worker "$s" "$w" "$h"
+    else echo "  $w: waiting, every account is at its limit"; fi
   done
   if [[ -n "$orch" ]]; then # last, from the tmux server: this may be running inside the orchestrator's pane
     h="$(least)"; echo "  orchestrator -> $h"
@@ -468,6 +545,8 @@ cmd_watch() { # [--loop | --stop]: start the watcher; --loop is the watcher itse
       local out last=""
       while tmux has-session -t "=$s" 2>/dev/null; do
         sleep "$WATCH_EVERY"
+        # A repo's own duo nudge (tells an idle duo holder to free it), when it has one.
+        [[ -f "$PWD/scripts/duo_nudge.py" ]] && python3 "$PWD/scripts/duo_nudge.py" "$PWD" >/dev/null 2>&1 || true
         out="$( (cmd_rebalance) 2>&1 || true)"
         [[ "$out" == "no agent is at its usage limit" ]] && { last=""; continue; }
         # Log moves; a repeated "every account is at its limit" only once.
@@ -517,13 +596,19 @@ EOF
   echo "commit .claude/skills, then 'agent start' and use /task, /session, /quick-task, /tasks, /sync"
 }
 
+cmd_unlimit() { # <account>: forget its remembered usage limit (after a plan upgrade or a reset the log did not show)
+  [[ $# -eq 1 ]] || die "usage: agent unlimit <account>"
+  rm -f "$(state_dir "$(session)")/limits/$1"; echo "$1: limit forgotten (agent rebalance now treats it as usable)"
+}
+
 cmd_accounts() {
   echo "a      ~/.claude (default)"
   local d
   for d in "$HOME"/.claude-*/; do
-    [[ -d "$d" ]] && echo "$(basename "$d" | sed 's/^\.claude-//')      $d"
+    [[ -d "$d" && "$d" != *.lock/ ]] && echo "$(basename "$d" | sed 's/^\.claude-//')      $d"
   done
   command -v codex >/dev/null && echo "codex  Codex CLI"
+  command -v agy >/dev/null && echo "agy    agy (Google Gemini)"
   return 0
 }
 
@@ -546,6 +631,7 @@ case "${1:-}" in
   done) shift; cmd_done "$@" ;;
   orch) shift; cmd_orch "$@" ;;
   rebalance) shift; cmd_rebalance "$@" ;;
+  unlimit) shift; cmd_unlimit "$@" ;;
   watch) shift; cmd_watch "$@" ;;
   profile) shift; cmd_profile "$@" ;;
   accounts) shift; cmd_accounts "$@" ;;
