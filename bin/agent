@@ -30,6 +30,8 @@ settings() { # the AGENT_* settings (README, Settings); called again after a con
   REMOTE_CONTROL="${AGENT_REMOTE_CONTROL:-1}"
   # Claude's usage-limit notice, looked for in the last lines of a window (a guess: see README, Known gaps).
   LIMIT_RE="${AGENT_LIMIT_RE:-hit your [^.]{0,20}limit|usage limit reached|limit reached.{0,20}resets|out of extra usage}"
+  # agy's quota notice ("Individual quota reached. ... Resets in 1h51m27s."), looked for the same way.
+  GEMINI_LIMIT_RE="${AGENT_GEMINI_LIMIT_RE:-quota reached}"
   # The watcher: a plain shell loop (no model, no tokens) running rebalance every WATCH_EVERY seconds.
   AUTO_REBALANCE="${AGENT_AUTO_REBALANCE:-1}"
   WATCH_EVERY="${AGENT_WATCH_EVERY:-90}"
@@ -56,16 +58,18 @@ agent send <name> <message>      type a message into a worker (refused while you
 agent done <name>                close a worker's window and remove its worktree (branch kept)
 agent orch <account> [--fresh]   restart the orchestrator on another account (same chat; --fresh starts
                                  a new one that picks up from its state file)
-agent rebalance                  move each Claude agent stuck at its usage limit (orchestrator too) to an
-                                 account that isn't; agents still working stay where they are
+agent rebalance                  move each Claude / Gemini agent stuck at its usage limit (orchestrator too)
+                                 to an account of its kind that isn't; agents still working stay where they are
 agent unlimit <account>          forget an account's remembered limit (after a plan upgrade)
 agent watch [--stop]             the background watcher (started by start and spawn): a shell loop that
                                  runs rebalance every 90 s; AGENT_AUTO_REBALANCE=0 turns it off
-agent profile <account>          create ~/.claude-<account> sharing your setup (then log in)
+agent profile <account>          create ~/.claude-<account> sharing your setup (then log in);
+                                 agy2, agy3...: a Gemini home ~/.agy-<n> instead
 agent accounts                   list accounts
 
 accounts: a = your default ~/.claude, any other name = ~/.claude-<name>, codex = Codex CLI,
-          agy = agy (Google Gemini)
+          agy1 = agy (Google Gemini) on ~/.gemini, agy2, agy3... = agy with HOME=~/.agy-<n>,
+          agy = whichever Gemini account is least loaded and not at its limit
 EOF
 }
 
@@ -80,7 +84,11 @@ config_dir() { # claude config dir for an account; empty for the default
 
 check_account() {
   [[ "$1" == codex ]] && { need codex; return; }
-  [[ "$1" == agy ]] && { need agy; return; }
+  if is_gemini "$1"; then
+    need agy
+    is_account "$1" || die "no Gemini home for '$1': run 'agent profile $1' and log in"
+    return
+  fi
   local dir; dir="$(config_dir "$1")"
   [[ -z "$dir" || -d "$dir" ]] || die "no profile for '$1': run 'agent profile $1' and log in"
 }
@@ -107,6 +115,70 @@ for x in sessions:
         print(x.get("id") or "-", x.get("pid", "")); break' "$3" "$2" || true
 }
 
+# --- Gemini (agy) accounts ---------------------------------------------------
+# agy1 is agy as you run it (~/.gemini, login in the system keyring). agy<n> runs agy with
+# HOME=~/.agy-<n>, a home of links to yours (see gemini_profile), and file-based token storage:
+# with HOME alone agy would still find agy1's login in the keyring.
+is_gemini() { [[ "$1" =~ ^agy([1-9][0-9]*)?$ ]]; }
+gemini_home() { case "$1" in agy|agy1) echo "$HOME" ;; *) echo "$HOME/.agy-${1#agy}" ;; esac; }
+gemini_accounts() { # those that exist (none without agy installed)
+  command -v agy >/dev/null || return 0
+  echo agy1
+  local d; for d in "$HOME"/.agy-*/; do [[ "${d%/}" =~ /\.agy-([2-9]|[1-9][0-9]+)$ ]] && echo "agy${BASH_REMATCH[1]}"; done
+  return 0
+}
+gemini_env() { # account: the environment prefix of its agy command
+  [[ "$1" == agy || "$1" == agy1 ]] && return
+  local h; h="$(gemini_home "$1")"
+  printf 'HOME=%q XDG_CONFIG_HOME=%q AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 ' "$h" "$h/.config"
+}
+
+# The id of the newest agy conversation in a folder, from any Gemini home (their conversations/
+# folder is shared, but each home remembers its own last conversation per folder).
+gemini_last_conversation() { # folder
+  local homes=() a; for a in $(gemini_accounts); do homes+=("$(gemini_home "$a")/.gemini/antigravity-cli"); done
+  python3 -c '
+import json, os, sys
+best = (0, "")
+for h in sys.argv[2:]:
+    try: cid = json.load(open(os.path.join(h, "cache", "last_conversations.json"))).get(sys.argv[1])
+    except Exception: continue
+    try: best = max(best, (os.path.getmtime(os.path.join(h, "conversations", cid + ".db")), cid))
+    except Exception: pass
+print(best[1])' "$1" "${homes[@]}" 2>/dev/null || true
+}
+
+# A folder trusted by one Gemini home is trusted by the account an agent moves to (no trust prompt).
+gemini_trust() { # account, folder
+  local homes=() a; for a in $(gemini_accounts); do homes+=("$(gemini_home "$a")/.gemini/antigravity-cli/settings.json"); done
+  python3 -c '
+import json, os, sys
+dst, folder = sys.argv[1], sys.argv[2]
+def load(f):
+    try: return json.load(open(f))
+    except Exception: return {}
+if not any(folder in load(f).get("trustedWorkspaces", []) for f in sys.argv[3:]): sys.exit()
+d = load(dst); t = d.setdefault("trustedWorkspaces", [])
+if folder in t: sys.exit()
+t.append(folder); os.makedirs(os.path.dirname(dst), exist_ok=True)
+json.dump(d, open(dst + ".tmp", "w"), indent=2); os.replace(dst + ".tmp", dst)' \
+    "$(gemini_home "$1")/.gemini/antigravity-cli/settings.json" "$2" "${homes[@]}" 2>/dev/null || true
+}
+
+# "agy": the Gemini account with the fewest agents in the session, skipping those at their limit.
+resolve_account() { # session (may not exist yet), account
+  [[ "$2" == agy ]] || { echo "$2"; return; }
+  local s="$1" now a n lim best="" bn=0 used; now="$(date +%s)"
+  used="$(tmux list-windows -t "=$s" -F '#{@agent_account}' 2>/dev/null | sed 's/^agy$/agy1/' || true)"
+  for a in $(gemini_accounts); do
+    lim="$(cat "$(state_dir "$s")/limits/$a" 2>/dev/null || echo 0)"
+    (( lim > now )) && continue
+    n="$(grep -cx "$a" <<<"$used" || true)"
+    [[ -z "$best" ]] || (( n < bn )) && { best="$a"; bn="$n"; }
+  done
+  echo "${best:-agy1}"
+}
+
 # The command line that starts an agent on an account. Set before calling:
 #   L_PROMPT  file with the first message (a new conversation), or
 #   L_RESUME  a session id to resume, or "last" for the newest conversation in the window's folder
@@ -120,11 +192,16 @@ launch_cmd() { # account
     else printf 'codex %s "$(cat %q)"' "$cargs" "$L_PROMPT"; fi
     return
   fi
-  if [[ "$account" == agy ]]; then
-    local gargs="$AGY_ARGS"
+  if is_gemini "$account"; then
+    local gargs="$AGY_ARGS" genv; genv="$(gemini_env "$account")"
     [[ -n "${L_WORKER:-}" && "$SKIP_PERMISSIONS" == 1 ]] && gargs+=" --dangerously-skip-permissions"
-    if [[ -n "${L_RESUME:-}" ]]; then printf 'agy --continue %s' "$gargs"
-    else printf 'agy %s -i "$(cat %q)"' "$gargs" "$L_PROMPT"; fi
+    if [[ -n "${L_RESUME:-}" ]]; then
+      # The folder's newest conversation, whichever Gemini account had it (--continue sees only its own).
+      local dir="${PWD_OF_WINDOW:-$PWD}" cid; cid="$(gemini_last_conversation "$dir")"
+      gemini_trust "$account" "$dir"
+      if [[ -n "$cid" ]]; then printf '%sagy --conversation %s %s' "$genv" "$cid" "$gargs"
+      else printf '%sagy --continue %s' "$genv" "$gargs"; fi
+    else printf '%sagy %s -i "$(cat %q)"' "$genv" "$gargs" "$L_PROMPT"; fi
     return
   fi
   local dir env=""; dir="$(config_dir "$account")"
@@ -222,7 +299,7 @@ launch_orchestrator() { # session, account, fresh|""
   local sidfile; sidfile="$(agents_dir "$s")/orchestrator.session"
   local sid; sid="$(cat "$sidfile" 2>/dev/null || true)"
   PWD_OF_WINDOW="$repo" L_SYS="$ORCH_PROMPT" L_RC="$(basename "$repo") orchestrator" L_RESUME="" L_SID="" L_PROMPT=""
-  if [[ "$account" == codex || "$account" == agy ]]; then # no system prompt flag: lead with the instructions
+  if [[ "$account" == codex ]] || is_gemini "$account"; then # no system prompt flag: lead with the instructions
     L_PROMPT="$(orch_prompt_file "$s").codex"
     { cat "$ORCH_PROMPT"; echo; cat "$(orch_prompt_file "$s")"; } >"$L_PROMPT"
   elif [[ -z "$fresh" && -n "$sid" ]]; then
@@ -258,7 +335,11 @@ restore() { # session
 # --- commands --------------------------------------------------------------
 
 # Claude Code makes ~/.claude-<name>.lock beside a config dir: never an account.
-is_account() { [[ "$1" != *.lock && ( "$1" == a || "$1" == codex || "$1" == agy || -d "$HOME/.claude-$1" ) ]]; }
+is_account() {
+  [[ "$1" != *.lock ]] || return 1
+  if is_gemini "$1"; then [[ "$1" == agy || "$1" == agy1 || -d "$(gemini_home "$1")" ]]
+  else [[ "$1" == a || "$1" == codex || -d "$HOME/.claude-$1" ]]; fi
+}
 
 cmd_start() { # [account] [repo], either order: an account that isn't a folder here is the account
   local account="" path="." arg
@@ -269,6 +350,7 @@ cmd_start() { # [account] [repo], either order: an account that isn't a folder h
   local repo; repo="$(cd "$path" && git rev-parse --show-toplevel)" || die "not a git repo"
   local s="agents-$(basename "$repo")"
   load_config "$s"
+  [[ -z "$account" ]] || account="$(resolve_account "$s" "$account")"
   command -v gh >/dev/null || echo "agent: gh not found: workers can't open PRs" >&2
   [[ "$SKIP_PERMISSIONS" != 1 ]] ||
     echo "agent: workers skip permission prompts (AGENT_SKIP_PERMISSIONS=1; config: $(state_dir "$s")/config)" >&2
@@ -309,6 +391,7 @@ Then end with one line: DONE <PR url>. If you're blocked, end with: BLOCKED <rea
   check_account "$account"
   local s repo; s="$(session)"; repo="$(repo_of "$s")"
   window_exists "$s" "$name" && die "worker '$name' exists"
+  account="$(resolve_account "$s" "$account")"
 
   local wt="$STATE_ROOT/worktrees/$(basename "$repo")/$name" branch="agent/$name"
   mkdir -p "$(dirname "$wt")"
@@ -386,6 +469,7 @@ cmd_orch() {
   local account="$1" fresh="${2:-}"
   check_account "$account"
   local s; s="$(session)"
+  account="$(resolve_account "$s" "$account")"
   [[ "$fresh" == --fresh ]] || fresh=""
   L_STOP_LIVE=1 launch_orchestrator "$s" "$account" "$fresh"
   echo "orchestrator restarted on $account"
@@ -393,7 +477,8 @@ cmd_orch() {
 
 cmd_profile() {
   [[ $# -eq 1 ]] || die "usage: agent profile <account>"
-  [[ "$1" != a && "$1" != codex && "$1" != agy ]] || die "'$1' needs no profile"
+  [[ "$1" != a && "$1" != codex && "$1" != agy && "$1" != agy1 ]] || die "'$1' needs no profile"
+  if is_gemini "$1"; then gemini_profile "$1"; return; fi
   local dir; dir="$(config_dir "$1")"
   mkdir -p "$dir"
   # Everything but the login: instructions, settings, skills, plugins, memory and conversations.
@@ -415,6 +500,34 @@ for name, cfg in servers.items():
         print("  mcp server copied:", name)' "$dir" || true
   echo "profile $1: $dir"
   echo "log in once: CLAUDE_CONFIG_DIR=$dir claude   (then /login with the other account)"
+}
+
+gemini_profile() { # agy<n>: ~/.agy-<n>, a home of links to yours, except agy's login and settings
+  local h; h="$(gemini_home "$1")"
+  local g="$HOME/.gemini/antigravity-cli" p n
+  mkdir -p "$h/.config" "$h/.gemini/antigravity-cli" "$h/.gemini/config"
+  # Tools the agent runs (git, gh, ssh...) see this HOME too: give them yours. Run again to link new ones.
+  for p in "$HOME"/.[!.]* "$HOME"/*; do
+    [[ -e "$p" || -L "$p" ]] || continue; n="${p##*/}"
+    case "$n" in .config|.gemini|.agy-*) continue ;; esac
+    [[ -e "$h/$n" || -L "$h/$n" ]] || ln -s "$p" "$h/$n"
+  done
+  for p in "$HOME"/.config/.[!.]* "$HOME"/.config/*; do # ~/.config/antigravity holds agy's login
+    [[ -e "$p" || -L "$p" ]] || continue; n="${p##*/}"
+    [[ "$n" == antigravity || -e "$h/.config/$n" || -L "$h/.config/$n" ]] || ln -s "$p" "$h/.config/$n"
+  done
+  # Conversations are shared, so a worker moved here resumes its chat (agy --conversation <id>).
+  for n in conversations brain annotations implicit; do
+    mkdir -p "$g/$n"; [[ -e "$h/.gemini/antigravity-cli/$n" ]] || ln -s "$g/$n" "$h/.gemini/antigravity-cli/$n"
+  done
+  # Settings (model, trusted folders) and MCP servers: copied once, as a start.
+  for n in antigravity-cli/settings.json antigravity-cli/hooks.json config/mcp_config.json; do
+    [[ -f "$HOME/.gemini/$n" && ! -e "$h/.gemini/$n" ]] && cp "$HOME/.gemini/$n" "$h/.gemini/$n"
+  done
+  echo "profile $1: $h"
+  echo "log in once (with the other Google account):"
+  echo "  HOME=$h XDG_CONFIG_HOME=$h/.config AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy"
+  echo "(not plain HOME=$h agy: that would find and reuse agy1's login in the keyring)"
 }
 
 claude_accounts() { echo a; local d; for d in "$HOME"/.claude-*/; do [[ -d "$d" && "$d" != *.lock/ ]] && basename "$d" | sed 's/^\.claude-//'; done; }
@@ -464,9 +577,40 @@ print(int(end))' "$since" && return 0
   return 1
 }
 
-wait_ready() { # session, window: until the new Claude shows its prompt (up to 90 s)
-  local i; for i in $(seq 90); do
-    tmux capture-pane -p -t "$1:$2" | grep -q '❯' && return 0; sleep 1
+# agy has no transcript to read: its quota notice is read from the window. "Resets in 1h51m27s" counts
+# from when it was printed, so the first sighting of each notice is remembered (limits/.seen-<window>).
+gemini_stuck_until() { # session, window: when its quota ends (epoch), if it is stuck at one
+  local s="$1" w="$2" text seen="$(state_dir "$1")/limits/.seen-$2"
+  text="$(tmux capture-pane -p -J -t "$s:$w" | grep -v '^[[:space:]]*$' | tail -n 12 | tr '\n' ' ')"
+  [[ "$text" =~ ($GEMINI_LIMIT_RE).* ]] || return 1
+  local note="${BASH_REMATCH[0]}" key end="" done="" k e d
+  if [[ "$note" =~ ^.{0,300}(Error ID: [-0-9a-f]+) || "$note" =~ ^.{0,300}Resets\ in\ [0-9dhms]+ ]]; then
+    note="${BASH_REMATCH[0]}" # the notice alone, not what follows it (the input box)
+  fi
+  key="$(md5sum <<<"$note" | cut -c1-32)"
+  [[ -f "$seen" ]] && read -r k e d <"$seen" && [[ "$k" == "$key" ]] && { end="$e"; done="${d:-}"; }
+  [[ -z "$done" ]] || return 1 # told to go on after this notice already
+  if [[ -z "$end" ]]; then
+    end=$(( $(date +%s) + 1800 )) # unreadable: look again in half an hour
+    if [[ "$note" =~ Resets\ in\ ([0-9dhms]+) ]]; then
+      local rest="${BASH_REMATCH[1]}" secs=0
+      while [[ "$rest" =~ ^([0-9]+)([dhms])(.*)$ ]]; do
+        case "${BASH_REMATCH[2]}" in d) secs=$(( secs + BASH_REMATCH[1] * 86400 )) ;; h) secs=$(( secs + BASH_REMATCH[1] * 3600 )) ;;
+          m) secs=$(( secs + BASH_REMATCH[1] * 60 )) ;; s) secs=$(( secs + BASH_REMATCH[1] )) ;; esac
+        rest="${BASH_REMATCH[3]}"
+      done
+      (( secs > 0 )) && end=$(( $(date +%s) + secs ))
+    fi
+    mkdir -p "${seen%/*}"; echo "$key $end" >"$seen"
+  fi
+  echo "$end"
+}
+gemini_mark_done() { local f; f="$(state_dir "$1")/limits/.seen-$2"; [[ -f "$f" ]] && echo "$(cut -d' ' -f1,2 "$f") done" >"$f"; return 0; }
+
+wait_ready() { # session, window, account: until the new agent shows its prompt (up to 90 s)
+  local re='❯' i; is_gemini "${3:-}" && re='for shortcuts'
+  for i in $(seq 90); do
+    tmux capture-pane -p -t "$1:$2" | grep -q "$re" && return 0; sleep 1
   done; return 1
 }
 
@@ -477,7 +621,7 @@ move_worker() { # session, name, account: resume its chat on the account, then t
   L_WORKER=1 L_STOP_LIVE=1 PWD_OF_WINDOW="$wt" L_RESUME=last L_RC="$(basename "$(repo_of "$s")") $name" L_SYS="" L_SID="" L_PROMPT=""
   run_in_window "$s" "$name" "$wt" "$account" "$(launch_cmd "$account")"
   if attached "$s" "$name"; then echo "  $name -> $account (you're in it: say continue yourself)"
-  elif wait_ready "$s" "$name"; then
+  elif wait_ready "$s" "$name" "$account"; then
     type_into "$s:$name" "Your account changed after a usage limit. Continue where you left off."
     echo "  $name -> $account, told to continue"
   else echo "  $name -> $account (no prompt yet: check it)"; fi
@@ -491,38 +635,45 @@ cmd_rebalance() { # a stuck agent: moved to an account that isn't at its limit, 
   local w a r cur windows=() acct=()
   while read -r w; do
     a="$(tmux show-options -w -t "$s:$w" -v @agent_account 2>/dev/null || recorded_account "$s" "$w")"
-    [[ "$a" == codex || "$a" == agy ]] && continue
+    [[ "$a" == codex ]] && continue
+    [[ "$a" == agy ]] && a=agy1 # recorded before there were several
     windows+=("$w"); acct+=("$a")
-    if r="$(stuck_until "$s" "$w")"; then # remember when this account is usable again
+    if is_gemini "$a"; then r="$(gemini_stuck_until "$s" "$w")" || continue
+    else r="$(stuck_until "$s" "$w")" || continue; fi
+    { # remember when this account is usable again
       stuck[$w]=$r; cur="$(cat "$dir/$a" 2>/dev/null || echo 0)"; (( r > cur )) && echo "$r" >"$dir/$a"
-    fi
+    }
   done < <(tmux list-windows -t "$s" -F '#W')
   (( ${#stuck[@]} )) || { echo "no agent is at its usage limit"; return 0; }
   local healthy=() h info=""
-  for h in $(claude_accounts); do
+  for h in $(claude_accounts) $(gemini_accounts); do
     cur="$(cat "$dir/$h" 2>/dev/null || echo 0)"
     if (( cur > now )); then full[$h]=$cur; info+="$h until $(date -d "@$cur" '+%a %H:%M'), "
     else healthy+=("$h"); count[$h]=0; fi
   done
   local i; for i in "${!windows[@]}"; do [[ -n "${count[${acct[$i]}]+x}" ]] && count[${acct[$i]}]=$(( count[${acct[$i]}] + 1 )); done
-  least() { local b="" x; for x in "${healthy[@]}"; do [[ -z "$b" || ${count[$x]} -lt ${count[$b]} ]] && b="$x"; done; echo "$b"; }
+  # The usable account of the same kind (Claude or Gemini) as $1 with the fewest agents.
+  least() { local b="" x; for x in "${healthy[@]}"; do
+    if is_gemini "$x"; then is_gemini "$1" || continue; else is_gemini "$1" && continue; fi
+    [[ -z "$b" || ${count[$x]} -lt ${count[$b]} ]] && b="$x"; done; echo "$b"; }
   echo "limits: ${info:-none};  usable: ${healthy[*]:-none}"
   local orch="" ow
   for i in "${!windows[@]}"; do
     w="${windows[$i]}"; a="${acct[$i]}"; [[ -n "${stuck[$w]:-}" ]] || continue
     if [[ -z "${full[$a]:-}" ]]; then # its own account is usable again: it just has not been told
+      is_gemini "$a" && gemini_mark_done "$s" "$w"
       if [[ "$w" == orchestrator ]]; then
         attached "$s" "$w" || type_into "$s:$w" "Your usage limit has reset. Continue where you left off."
         echo "  $w: limit over on $a, told to continue"
       elif attached "$s" "$w"; then echo "  $w: limit over on $a (you're in it: say continue)"
       else type_into "$s:$w" "Your usage limit has reset. Continue where you left off."; echo "  $w: limit over on $a, told to continue"; fi
-    elif (( ${#healthy[@]} )); then
-      if [[ "$w" == orchestrator ]]; then orch=1; continue; fi
-      h="$(least)"; count[$h]=$(( count[$h] + 1 )); move_worker "$s" "$w" "$h"
-    else echo "  $w: waiting, every account is at its limit"; fi
+    elif h="$(least "$a")"; [[ -n "$h" ]]; then
+      if [[ "$w" == orchestrator ]]; then orch="$a"; continue; fi
+      count[$h]=$(( count[$h] + 1 )); move_worker "$s" "$w" "$h"
+    else echo "  $w: waiting, every $(is_gemini "$a" && echo Gemini || echo Claude) account is at its limit"; fi
   done
   if [[ -n "$orch" ]]; then # last, from the tmux server: this may be running inside the orchestrator's pane
-    h="$(least)"; echo "  orchestrator -> $h"
+    h="$(least "$orch")"; echo "  orchestrator -> $h"
     tmux run-shell -b "AGENT_SESSION=$s $(printf %q "$HERE/bin/agent") orch $h >/dev/null 2>&1"
   fi
 }
@@ -598,7 +749,10 @@ EOF
 
 cmd_unlimit() { # <account>: forget its remembered usage limit (after a plan upgrade or a reset the log did not show)
   [[ $# -eq 1 ]] || die "usage: agent unlimit <account>"
-  rm -f "$(state_dir "$(session)")/limits/$1"; echo "$1: limit forgotten (agent rebalance now treats it as usable)"
+  local a names="$1"; [[ "$1" == agy ]] && names="$(gemini_accounts)" # agy: every Gemini account
+  for a in $names; do
+    rm -f "$(state_dir "$(session)")/limits/$a"; echo "$a: limit forgotten (agent rebalance now treats it as usable)"
+  done
 }
 
 cmd_accounts() {
@@ -608,7 +762,11 @@ cmd_accounts() {
     [[ -d "$d" && "$d" != *.lock/ ]] && echo "$(basename "$d" | sed 's/^\.claude-//')      $d"
   done
   command -v codex >/dev/null && echo "codex  Codex CLI"
-  command -v agy >/dev/null && echo "agy    agy (Google Gemini)"
+  local a
+  for a in $(gemini_accounts); do
+    if [[ "$a" == agy1 ]]; then echo "agy1   agy (Google Gemini), ~/.gemini"; else echo "$a   agy, HOME=$(gemini_home "$a")"; fi
+  done
+  command -v agy >/dev/null && echo "agy    the least loaded Gemini account not at its limit"
   return 0
 }
 

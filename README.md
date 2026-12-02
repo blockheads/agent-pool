@@ -29,6 +29,7 @@ It's a personal tool that grew out of daily use on one project. It works on Linu
 - [`claude`](https://docs.claude.com/en/docs/claude-code) (Claude Code), logged in
 - [`gh`](https://cli.github.com), logged in (`gh auth login`): workers open and review PRs with it
 - `codex` (optional): only needed for Codex reviewers
+- `agy` (optional): only needed for Gemini workers
 
 `agent` checks these when it starts and says what's missing.
 
@@ -50,6 +51,32 @@ agent profile b      # creates ~/.claude-b, sharing ~/.claude's settings, skills
 cl b                 # run Claude as b, then /login with the other account
 agent accounts
 ```
+
+### Several Gemini accounts
+
+`agy1` is agy as you normally run it (`~/.gemini`). `agy2`, `agy3`, ... are more Google accounts, each run as agy
+with `HOME=~/.agy-<n>`. Asking for `agy` picks the Gemini account with the fewest agents that isn't at its quota,
+and [rebalance](#usage-limits) moves Gemini agents between them.
+
+```bash
+agent profile agy2   # creates ~/.agy-2, then prints the login command:
+HOME=~/.agy-2 XDG_CONFIG_HOME=~/.agy-2/.config AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy   # sign in with the other account
+agent accounts       # agy1, agy2, and agy (= the least loaded)
+```
+
+How it works, and why:
+
+- agy keeps its login in the system keyring, not in `~/.gemini`, so `HOME=~/.agy-2 agy` alone still signs in as
+  `agy1`. `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` makes agy store the login in a file under that HOME instead.
+  `agent` sets it for every `agy<n>` launch. Log in with the full command above, not plain `HOME=... agy`.
+- The tools an agent runs (git, gh, ...) see that HOME too, so `~/.agy-<n>` links to everything in your home
+  except `.gemini` and `.config/antigravity` (agy's login). Run `agent profile agy2` again to link files added
+  since.
+- Conversations are shared: `~/.agy-<n>/.gemini/antigravity-cli/{conversations,brain,annotations,implicit}` link
+  to `~/.gemini`'s. A moved or restored agy agent resumes with `agy --conversation <id>`, using the folder's
+  newest conversation from any Gemini home (`--continue` only knows the conversations its own home started).
+- Settings (model, trusted folders) and MCP servers are copied once when the profile is made. When an agent moves
+  to another Gemini account, its folder is added to that account's trusted folders so no trust prompt blocks it.
 
 Open each repo once with each account (`claude`, `cl b`, `codex`) and accept "trust this folder". Worktrees of a
 trusted repo are trusted, so workers start without asking.
@@ -121,6 +148,13 @@ When a Claude agent shows a usage-limit message, `agent rebalance` resumes its c
 the fewest agents that isn't limited, then tells it to continue. Agents that are still working stay put. The
 orchestrator moves too.
 
+Gemini agents work the same way, among the Gemini accounts. agy has no transcript to read, so its quota notice is
+read from the window (`Individual quota reached. ... Resets in 1h51m27s.`). The reset time goes into
+`~/.agent-pool/agents-<repo>/limits/agy<n>`, like Claude's, and each notice is counted from when it was first seen.
+When a limit is over and the agent hasn't moved, it's told to continue once. Codex agents are never moved.
+
+`agent unlimit <account>` forgets a remembered limit. `agent unlimit agy` forgets every Gemini account's.
+
 `agent start` and `agent spawn` start a background watcher, `agent watch`. It's a plain shell loop with no model
 and no tokens, that runs rebalance every 90 s while the session exists. Its log is
 `~/.agent-pool/agents-<repo>/rebalance.log`. Use `agent watch --stop` to stop it, or `AGENT_AUTO_REBALANCE=0` to
@@ -183,6 +217,7 @@ Set these in the environment, or per repo in `~/.agent-pool/agents-<repo>/config
 - `AGENT_REMOTE_CONTROL=0`: don't join Remote Control.
 - `AGENT_AUTO_REBALANCE=0`: no background watcher. `AGENT_WATCH_EVERY`: its interval in seconds (default 90).
 - `AGENT_LIMIT_RE`: the regex that detects a usage-limit message (see Known gaps).
+- `AGENT_GEMINI_LIMIT_RE`: the same for agy's quota notice (default `quota reached`).
 - `AGENT_STATUS_LINES`: how many last lines `agent status` shows per worker (default 5).
 - `AGENT_STATE_ROOT` (default `~/.agent-pool`): state files and worktrees.
 - `AGENT_NO_ATTACH=1`: `agent start` sets everything up but doesn't attach.
@@ -202,6 +237,9 @@ Set these in the environment, or per repo in `~/.agent-pool/agents-<repo>/config
 - **Rebalance has never seen a real usage limit.** `AGENT_LIMIT_RE` is a guess at Claude's wording. If it doesn't
   match, nothing moves. If it matches something else, a working agent gets restarted. Check
   `rebalance.log` and adjust the regex.
+- **Gemini rotation has been tested with a fake agy only.** The quota text is agy 1.5.21's real wording, and a
+  conversation made under one HOME opens by id under another. But no worker has yet been moved to a second real
+  Google account mid-task.
 - **No tests.** Everything has been checked by hand.
 - **Linux only so far.** It uses `/proc` for uuids and `readlink -f`, and has never run on macOS. Even with a newer
   bash, expect fixes to be needed there.
