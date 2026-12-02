@@ -7,8 +7,8 @@ argument-hint: "[-a <account>] <name> [topic]"
 Start one worker that the user will drive in its own tmux window. Do not plan or build anything yourself.
 
 1. **Name:** the first argument (lowercase, dashes). It must not match a running worker (`agent status`).
-2. **Account:** `-a` if given. Otherwise run `agent status` and pick whichever Claude account (`agent accounts`;
-   not `codex`) runs the fewest workers, `a` on a tie.
+2. **Account:** `-a` if given (`a`, `b`, `c` Claude; `codex`; `agy` Google Gemini). Otherwise run `agent status` and pick whichever Claude account (`agent accounts`;
+   not `codex` or `agy`) runs the fewest workers, `a` on a tie.
 3. **Spawn:** `agent spawn --no-pr <account> <name> "<topic>\n\n<footer>"` with the footer below, verbatim. With no
    topic, use `The user will describe the work when they attach.` as the topic.
 4. **Report:** `Started session <name> on <account>. Attach: tmux window <name>.` If the orchestrator state file

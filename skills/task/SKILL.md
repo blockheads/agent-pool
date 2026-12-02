@@ -9,8 +9,8 @@ work yourself.
 
 1. **Name:** `--name` if given, else 2-3 lowercase words from the prompt joined by dashes (e.g. `fix-login-redirect`).
    It must not match a running worker (`agent status` lists them).
-2. **Account:** `-a` if given. Otherwise run `agent status` and pick whichever Claude account (`agent accounts`;
-   not `codex`) runs the fewest workers, `a` on a tie.
+2. **Account:** `-a` if given (`a`, `b`, `c` Claude; `codex`; `agy` Google Gemini). Otherwise run `agent status` and pick whichever Claude account (`agent accounts`;
+   not `codex` or `agy`) runs the fewest workers, `a` on a tie.
 3. **Spawn:** `agent spawn --no-pr <account> <name> "<prompt>\n\n<footer>"` with the footer below, verbatim.
 4. **Report:** `Started <name> on <account>: <prompt, one line>.` If the orchestrator state file exists
    (`{{STATE_FILE}}`), add the task under **Tasks** there.
