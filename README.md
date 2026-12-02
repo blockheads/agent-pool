@@ -69,6 +69,8 @@ How it works, and why:
 - agy keeps its login in the system keyring, not in `~/.gemini`, so `HOME=~/.agy-2 agy` alone still signs in as
   `agy1`. `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` makes agy store the login in a file under that HOME instead.
   `agent` sets it for every `agy<n>` launch. Log in with the full command above, not plain `HOME=... agy`.
+  The token then lives in `~/.agy-<n>/.gemini/antigravity-cli/antigravity-oauth-token`, which is why that folder
+  is a real one and only the conversation folders inside it are shared.
 - The tools an agent runs (git, gh, ...) see that HOME too, so `~/.agy-<n>` links to everything in your home
   except `.gemini` and `.config/antigravity` (agy's login). Run `agent profile agy2` again to link files added
   since.
@@ -238,8 +240,8 @@ Set these in the environment, or per repo in `~/.agent-pool/agents-<repo>/config
   match, nothing moves. If it matches something else, a working agent gets restarted. Check
   `rebalance.log` and adjust the regex.
 - **Gemini rotation has been tested with a fake agy only.** The quota text is agy 1.5.21's real wording, and a
-  conversation made under one HOME opens by id under another. But no worker has yet been moved to a second real
-  Google account mid-task.
+  conversation made under one HOME opens by id under another, and a second real Google account logs in separately.
+  But no worker has yet been moved to it mid-task.
 - **No tests.** Everything has been checked by hand.
 - **Linux only so far.** It uses `/proc` for uuids and `readlink -f`, and has never run on macOS. Even with a newer
   bash, expect fixes to be needed there.
